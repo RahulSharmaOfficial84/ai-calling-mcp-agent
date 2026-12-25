@@ -27,7 +27,7 @@ logger = logging.getLogger("gemini_rotator")
 
 GEMINI_LIVE_WS_BASE = (
     "wss://generativelanguage.googleapis.com/ws/"
-    "google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContent"
+    "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 )
 
 
@@ -262,7 +262,7 @@ class GeminiLiveBridgeSession:
         self.on_audio_downlink = on_audio_downlink
         self.on_tool_call = on_tool_call
         self.on_transcript = on_transcript
-        self.model = model or os.getenv("GEMINI_LIVE_MODEL", "gemini-2.0-flash-exp")
+        self.model = model or os.getenv("GEMINI_LIVE_MODEL", "gemini-4-live")
         self.transcript = LiveCallTranscript()
         self.muted = False
 
