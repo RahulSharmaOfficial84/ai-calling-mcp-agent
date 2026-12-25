@@ -58,7 +58,7 @@ class PostCallAnalyzer:
     def __init__(self, db: Database, rotator: GeminiKeyRotator) -> None:
         self.db = db
         self.rotator = rotator
-        self.model = os.getenv("GEMINI_ANALYSIS_MODEL", "gemini-2.0-flash")
+        self.model = os.getenv("GEMINI_ANALYSIS_MODEL", "gemini-2.5-flash-lite")
 
     async def analyze_and_store(
         self,
