@@ -156,8 +156,8 @@ class RuleEngine:
                     ),
                 )
 
-        # RULE 01: Default Saved Contacts Safeguard
-        if is_saved_in_contacts:
+        # RULE 01: Default Saved Contacts Safeguard (protects personal INBOUND calls)
+        if is_saved_in_contacts and direction.upper() != "OUTBOUND":
             return CallRoutingDecision(
                 action="IGNORE",
                 mode="NONE",
