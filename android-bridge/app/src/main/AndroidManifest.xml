@@ -15,6 +15,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_PHONE_CALL" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
 
     <!-- Audio, Bluetooth, Overlay & Hard Full-Screen Takeover Alerts -->
@@ -62,7 +63,7 @@
             android:name=".BridgeForegroundService"
             android:enabled="true"
             android:exported="false"
-            android:foregroundServiceType="phoneCall|microphone|dataSync"
+            android:foregroundServiceType="phoneCall|microphone|mediaPlayback"
             tools:targetApi="34" />
 
         <service

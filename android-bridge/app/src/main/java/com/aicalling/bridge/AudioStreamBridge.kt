@@ -3,6 +3,8 @@ package com.aicalling.bridge
 import android.annotation.SuppressLint
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
@@ -11,6 +13,7 @@ import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
+import android.os.Build
 import android.os.Process
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
@@ -27,14 +30,17 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /**
- * AudioStreamBridge (Production Zero-Echo DSP Engine)
+ * AudioStreamBridge (Production Zero-Echo DSP Engine — Android 12–17 Compatible)
+ * - Modern AudioManager.setCommunicationDevice(TYPE_BUILTIN_SPEAKER) + OnCommunicationDeviceChangedListener
+ * - Explicit AudioFocusRequest (AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+ * - USAGE_ASSISTANCE_NAVIGATION_GUIDANCE + CONTENT_TYPE_SPEECH AudioTrack for in-call speech playback
+ * - 95% max volume enforcement on STREAM_MUSIC, STREAM_VOICE_CALL, and STREAM_ACCESSIBILITY
  * - WebRTC SDK native AEC probe + AcousticEchoCanceler + NoiseSuppressor + AutomaticGainControl
  * - Real-time 16kHz PCM16 Jitter Buffer (<1.0s latency) + adaptive Smart VAD with barge-in
- * - Supports `[ LISTEN LIVE ]` silent monitoring and seamless `Owner Takeover` (mutes AI output
- *   and pauses AI uplink so the user's local microphone routes directly to the live call).
  */
 class AudioStreamBridge(
     private val context: Context,
@@ -66,6 +72,9 @@ class AudioStreamBridge(
     private var ns: NoiseSuppressor? = null
     private var agc: AutomaticGainControl? = null
 
+    private var audioFocusRequest: AudioFocusRequest? = null
+    private var commDeviceChangedListener: AudioManager.OnCommunicationDeviceChangedListener? = null
+
     private var captureJob: Job? = null
     private var playbackJob: Job? = null
 
@@ -85,7 +94,6 @@ class AudioStreamBridge(
             jitterQueue.clear()
             synchronized(downlinkRemainder) { downlinkRemainder.clear() }
             try { audioTrack?.pause(); audioTrack?.flush() } catch (_: Exception) {}
-            // Keep call audio live on speaker/earpiece so owner speaks directly into mic
             configureAudioManager(enableSpeakerphone = true, inCallTakeover = true)
             Log.i(TAG, "Owner Takeover ACTIVE: AI muted, local mic routed directly to call.")
         } else {
@@ -98,19 +106,7 @@ class AudioStreamBridge(
     fun setListenLive(enabled: Boolean) {
         listenLiveEnabled.set(enabled)
         if (running.get() && !ownerTakeoverActive.get()) {
-            val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-            try {
-                // Ensure audible monitoring volume without interrupting AI call routing
-                if (enabled) {
-                    val maxVol = am?.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL) ?: 5
-                    val curVol = am?.getStreamVolume(AudioManager.STREAM_VOICE_CALL) ?: 0
-                    if (curVol < maxVol / 2) {
-                        am?.setStreamVolume(AudioManager.STREAM_VOICE_CALL, maxVol / 2, 0)
-                    }
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "Listen-live volume adjust failed: ${e.message}")
-            }
+            boostActiveCallVolumes()
         }
         Log.i(TAG, "Listen Live monitoring enabled=$enabled")
     }
@@ -126,7 +122,11 @@ class AudioStreamBridge(
             false
         }
 
+        registerCommunicationDeviceGuard()
         configureAudioManager(enableSpeakerphone = true, inCallTakeover = false)
+        boostActiveCallVolumes()
+        requestTransientAudioFocus()
+
         jitterQueue.clear()
         synchronized(downlinkRemainder) { downlinkRemainder.clear() }
 
@@ -165,7 +165,7 @@ class AudioStreamBridge(
         val player = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                    .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build()
             )
@@ -188,7 +188,7 @@ class AudioStreamBridge(
 
         startCaptureLoop(recorder)
         startJitterPlaybackLoop(player)
-        Log.i(TAG, "AudioStreamBridge started (16kHz PCM16 + AEC/NS/AGC + JitterBuffer + Smart VAD).")
+        Log.i(TAG, "AudioStreamBridge started (Android 17 nav-speech + setCommunicationDevice + AudioFocus + AEC/NS/AGC).")
     }
 
     fun playDownlinkAudio(pcm16Bytes: ByteArray) {
@@ -219,7 +219,6 @@ class AudioStreamBridge(
                 val read = recorder.read(frameBuf, 0, FRAME_BYTES)
                 if (read != FRAME_BYTES) continue
 
-                // While Owner Takeover is active, do NOT stream uplink to Gemini Live
                 if (ownerTakeoverActive.get()) continue
 
                 val rms = computeRms(frameBuf)
@@ -303,6 +302,9 @@ class AudioStreamBridge(
         playbackJob = null
         jitterQueue.clear()
 
+        unregisterCommunicationDeviceGuard()
+        abandonTransientAudioFocus()
+
         try { aec?.release() } catch (_: Exception) {}
         try { ns?.release() } catch (_: Exception) {}
         try { agc?.release() } catch (_: Exception) {}
@@ -317,7 +319,101 @@ class AudioStreamBridge(
         configureAudioManager(enableSpeakerphone = false, inCallTakeover = false)
     }
 
-    @Suppress("DEPRECATION")
+    private fun forceSpeakerCommunicationDevice(am: AudioManager) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            try {
+                val speakerDevice = am.availableCommunicationDevices
+                    .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                if (speakerDevice != null) {
+                    val ok = am.setCommunicationDevice(speakerDevice)
+                    Log.i(TAG, "setCommunicationDevice(TYPE_BUILTIN_SPEAKER) -> $ok")
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "setCommunicationDevice failed: ${e.message}")
+            }
+        }
+    }
+
+    private fun registerCommunicationDeviceGuard() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        unregisterCommunicationDeviceGuard()
+        val listener = AudioManager.OnCommunicationDeviceChangedListener { device ->
+            if (running.get() && !ownerTakeoverActive.get() &&
+                device?.type != AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+            ) {
+                Log.i(TAG, "Dialer reset route to ${device?.type}; forcing TYPE_BUILTIN_SPEAKER back on.")
+                forceSpeakerCommunicationDevice(am)
+            }
+        }
+        commDeviceChangedListener = listener
+        try {
+            am.addOnCommunicationDeviceChangedListener(context.mainExecutor, listener)
+        } catch (e: Exception) {
+            Log.w(TAG, "addOnCommunicationDeviceChangedListener failed: ${e.message}")
+        }
+    }
+
+    private fun unregisterCommunicationDeviceGuard() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        val listener = commDeviceChangedListener ?: return
+        commDeviceChangedListener = null
+        try {
+            am.removeOnCommunicationDeviceChangedListener(listener)
+        } catch (_: Exception) {}
+    }
+
+    private fun requestTransientAudioFocus() {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        try {
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                .setAudioAttributes(attrs)
+                .setWillPauseWhenDucked(false)
+                .setOnAudioFocusChangeListener { focusChange ->
+                    Log.d(TAG, "AudioFocus changed: $focusChange")
+                }
+                .build()
+            audioFocusRequest = req
+            val res = am.requestAudioFocus(req)
+            Log.i(TAG, "AudioFocusRequest(GAIN_TRANSIENT_MAY_DUCK) result=$res")
+        } catch (e: Exception) {
+            Log.w(TAG, "requestAudioFocus failed: ${e.message}")
+        }
+    }
+
+    private fun abandonTransientAudioFocus() {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        val req = audioFocusRequest ?: return
+        audioFocusRequest = null
+        try {
+            am.abandonAudioFocusRequest(req)
+        } catch (_: Exception) {}
+    }
+
+    private fun boostActiveCallVolumes() {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        for (stream in intArrayOf(
+            AudioManager.STREAM_MUSIC,
+            AudioManager.STREAM_VOICE_CALL,
+            AudioManager.STREAM_ACCESSIBILITY
+        )) {
+            try {
+                val maxVol = am.getStreamMaxVolume(stream)
+                if (maxVol > 0) {
+                    val target = (maxVol * 0.95).roundToInt().coerceIn(1, maxVol)
+                    am.setStreamVolume(stream, target, 0)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Volume boost failed for stream $stream: ${e.message}")
+            }
+        }
+    }
+
     private fun configureAudioManager(enableSpeakerphone: Boolean, inCallTakeover: Boolean) {
         val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
         try {
@@ -326,7 +422,11 @@ class AudioStreamBridge(
                 enableSpeakerphone -> AudioManager.MODE_IN_COMMUNICATION
                 else -> AudioManager.MODE_NORMAL
             }
-            am.isSpeakerphoneOn = enableSpeakerphone
+            if (enableSpeakerphone) {
+                forceSpeakerCommunicationDevice(am)
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                try { am.clearCommunicationDevice() } catch (_: Exception) {}
+            }
             am.isMicrophoneMute = false
         } catch (e: Exception) {
             Log.w(TAG, "Failed configuring AudioManager: ${e.message}")

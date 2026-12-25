@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
+import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
@@ -295,11 +296,17 @@ class CallAccessibilityService : AccessibilityService() {
             if (activeCallHandledByAi) {
                 try {
                     val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-                    @Suppress("DEPRECATION")
                     if (am != null) {
                         am.mode = AudioManager.MODE_IN_COMMUNICATION
-                        am.isSpeakerphoneOn = true
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            val speaker = am.availableCommunicationDevices
+                                .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                            if (speaker != null) {
+                                am.setCommunicationDevice(speaker)
+                            }
+                        }
                     }
+                    BridgeForegroundService.instance?.enforceSpeakerphone()
                 } catch (_: Exception) {}
             }
         }

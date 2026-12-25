@@ -12,6 +12,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.Ringtone
 import android.media.RingtoneManager
@@ -541,13 +542,29 @@ class BridgeForegroundService : Service() {
         }
     }
 
-    private fun enforceSpeakerphone() {
+    fun enforceSpeakerphone() {
         try {
-            val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-            @Suppress("DEPRECATION")
-            if (am != null) {
-                am.mode = AudioManager.MODE_IN_COMMUNICATION
-                am.isSpeakerphoneOn = true
+            val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            am.mode = AudioManager.MODE_IN_COMMUNICATION
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val speaker = am.availableCommunicationDevices
+                    .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                if (speaker != null) {
+                    am.setCommunicationDevice(speaker)
+                }
+            }
+            for (stream in intArrayOf(
+                AudioManager.STREAM_MUSIC,
+                AudioManager.STREAM_VOICE_CALL,
+                AudioManager.STREAM_ACCESSIBILITY
+            )) {
+                try {
+                    val maxVol = am.getStreamMaxVolume(stream)
+                    if (maxVol > 0) {
+                        val targetVol = ((maxVol * 0.95).toInt()).coerceIn(1, maxVol)
+                        am.setStreamVolume(stream, targetVol, 0)
+                    }
+                } catch (_: Exception) {}
             }
         } catch (_: Exception) {}
     }
@@ -692,7 +709,7 @@ class BridgeForegroundService : Service() {
     private fun promoteToForeground(statusText: String) {
         val notification = buildNotification(statusText)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            val fgsTypes = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or
+            val fgsTypes = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
             startForeground(NOTIFICATION_ID, notification, fgsTypes)
         } else {
