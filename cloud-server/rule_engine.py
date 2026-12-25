@@ -211,7 +211,7 @@ class RuleEngine:
                 f"Speak natural, calm Hindi/Hinglish matching the caller's language. "
                 f"Deliver ONLY this realistic, professional excuse: \"{excuse_prompt}\". "
                 "STRICT POLICY: Never invent fake emergencies, dramatic stories, or unrealistic claims. "
-                "Politely confirm that the owner will call back once free, then call the `end_call` tool."
+                "Deliver the excuse warmly, then STAY ON THE LINE and wait for the caller to respond. Answer any follow-up questions politely or note any message they want to leave. NEVER call `end_call` in your first turn — ONLY call `end_call` AFTER the caller says okay, bye, or finishes speaking."
             )
 
         if mode == "PERSONAL_REMINDER":
