@@ -1,5 +1,6 @@
 package com.aicalling.bridge
 
+import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -9,27 +10,41 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
+import android.media.AudioManager
 import android.media.Ringtone
 import android.media.RingtoneManager
+import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Bundle
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.telecom.TelecomManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
  * BridgeForegroundService
  * - Bulletproof 24/7 anti-kill Foreground Service with WakeLock & WifiLock
+ * - Directly places SIM outbound calls via TelecomManager.placeCall / ACTION_CALL (zero popup,
+ *   zero dependency on AccessibilityService binding for SIM calls!) and starts AI voice streaming
  * - Streams real-time Live Transcript lines (<200ms) to LiveCallActivity
- * - Triggers Hard Full-Screen Takeover Alert (heavy vibration + ringtone + full-screen intent)
- *   on `TAKEOVER_REQUEST` and orchestrates `TAKEOVER_ACTIVE`, `TAKEOVER_ENDED`, `TAKEOVER_SKIPPED`.
+ * - Triggers Hard Full-Screen Takeover Alert on `TAKEOVER_REQUEST`
  */
 class BridgeForegroundService : Service() {
 
@@ -100,11 +115,17 @@ class BridgeForegroundService : Service() {
         }
     }
 
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val mainHandler = Handler(Looper.getMainLooper())
+
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var wsClient: WebSocketClient? = null
     private var audioBridge: AudioStreamBridge? = null
     private var activeRingtone: Ringtone? = null
+    private var callKickoffJob: Job? = null
+
+    @Volatile private var activeVoiceSession: Boolean = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -150,6 +171,7 @@ class BridgeForegroundService : Service() {
 
     override fun onDestroy() {
         teardown()
+        scope.cancel()
         instance = null
         super.onDestroy()
     }
@@ -159,6 +181,8 @@ class BridgeForegroundService : Service() {
     fun isWebSocketConnected(): Boolean = wsClient?.isConnected() ?: false
 
     fun startAudioStream() {
+        if (activeVoiceSession) return
+        activeVoiceSession = true
         liveTranscript.clear()
         takeoverState = TakeoverState.IDLE
         takeoverReason = ""
@@ -173,6 +197,8 @@ class BridgeForegroundService : Service() {
     }
 
     fun stopAudioStream() {
+        callKickoffJob?.cancel()
+        activeVoiceSession = false
         stopTakeoverAlarm()
         takeoverState = TakeoverState.IDLE
         takeoverReason = ""
@@ -270,15 +296,138 @@ class BridgeForegroundService : Service() {
                 notifyUiMeta()
             }
 
+            "dial_outbound", "dial_reminder" -> {
+                val channel = msg.optString("channel", "SIM").uppercase()
+                if (channel == "SIM") {
+                    // Handle SIM dialing & AI voice directly inside ForegroundService
+                    // (works 100% reliably even if AccessibilityService is unbound!)
+                    handleDirectSimOutbound(msg)
+                } else {
+                    CallAccessibilityService.instance?.handleCloudCommand(msg)
+                        ?: sendClientLog("WHATSAPP_ACCESSIBILITY_UNBOUND")
+                }
+            }
+
+            "hangup_call" -> {
+                hangUpSimDirect()
+                CallAccessibilityService.instance?.handleCloudCommand(msg)
+                stopAudioStream()
+            }
+
+            "save_contact" -> {
+                ContactManager.saveLeadContact(
+                    applicationContext,
+                    msg.optString("display_name", "Lead"),
+                    msg.optString("phone_number", ""),
+                    msg.optString("notes", "")
+                )
+            }
+
             else -> {
                 CallAccessibilityService.instance?.handleCloudCommand(msg)
-                    ?: handleFallbackCommand(msg)
             }
         }
     }
 
+    @SuppressLint("MissingPermission")
+    private fun handleDirectSimOutbound(msg: JSONObject) {
+        val phone = msg.optString("phone_number", "").trim()
+        val leadName = msg.optString("lead_name", "Lead").trim()
+        val direction = if (msg.optString("type").equals("DIAL_REMINDER", ignoreCase = true)) {
+            "REMINDER"
+        } else {
+            "OUTBOUND"
+        }
+        val prompt = msg.optString("message_prompt", "")
+
+        if (phone.isEmpty()) {
+            sendClientLog("DIAL_ERROR:EMPTY_PHONE")
+            return
+        }
+
+        activeLeadName = leadName
+        activePhoneNumber = phone
+        notifyUiMeta()
+
+        // Place call directly via TelecomManager.placeCall (zero user tap, works from background)
+        mainHandler.post {
+            var placed = false
+            try {
+                val tm = getSystemService(Context.TELECOM_SERVICE) as? TelecomManager
+                if (tm != null) {
+                    val uri = Uri.fromParts("tel", phone, null)
+                    val extras = Bundle().apply {
+                        putBoolean(TelecomManager.EXTRA_START_CALL_WITH_SPEAKERPHONE, true)
+                    }
+                    tm.placeCall(uri, extras)
+                    placed = true
+                    sendClientLog("TELECOM_PLACE_CALL_OK:$phone")
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "TelecomManager.placeCall failed (${e.message}), trying ACTION_CALL")
+            }
+
+            if (!placed) {
+                try {
+                    val intent = Intent(Intent.ACTION_CALL).apply {
+                        data = Uri.parse("tel:${Uri.encode(phone)}")
+                        flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                    }
+                    startActivity(intent)
+                    sendClientLog("ACTION_CALL_OK:$phone")
+                } catch (e: Exception) {
+                    Log.e(TAG, "ACTION_CALL failed: ${e.message}")
+                    sendClientLog("DIAL_FAILED:${e.message}")
+                    return@post
+                }
+            }
+        }
+
+        // Start AI voice session & enforce speakerphone right after call initiates
+        callKickoffJob?.cancel()
+        callKickoffJob = scope.launch {
+            delay(3000L)
+            val isSaved = ContactManager.isNumberSaved(applicationContext, phone)
+            sendControl(
+                JSONObject().apply {
+                    put("type", "CALL_STARTED")
+                    put("phone_number", phone)
+                    put("lead_name", leadName)
+                    put("direction", direction)
+                    put("channel", "SIM")
+                    put("is_saved_in_contacts", isSaved)
+                    if (prompt.isNotBlank()) put("message_prompt", prompt)
+                }
+            )
+            startAudioStream()
+            delay(1500L)
+            try {
+                val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                @Suppress("DEPRECATION")
+                if (am != null) {
+                    am.mode = AudioManager.MODE_IN_COMMUNICATION
+                    am.isSpeakerphoneOn = true
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun hangUpSimDirect() {
+        val tm = getSystemService(Context.TELECOM_SERVICE) as? TelecomManager ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            try {
+                @Suppress("DEPRECATION")
+                tm.endCall()
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun sendClientLog(event: String) {
+        sendControl(JSONObject().put("type", "CLIENT_LOG").put("event", event))
+    }
+
     private fun triggerHardTakeoverAlert(leadName: String, reason: String) {
-        // 1. Heavy vibration + custom ringtone
         try {
             val pattern = longArrayOf(0, 500, 200, 500, 200, 700)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -289,44 +438,32 @@ class BridgeForegroundService : Service() {
                 val vib = getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
                 vib?.vibrate(VibrationEffect.createWaveform(pattern, 0))
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "Vibration failed: ${e.message}")
-        }
+        } catch (_: Exception) {}
 
         try {
             val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
             activeRingtone?.stop()
             activeRingtone = RingtoneManager.getRingtone(applicationContext, uri)?.apply {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    isLooping = true
-                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) isLooping = true
                 play()
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "Ringtone alert failed: ${e.message}")
-        }
+        } catch (_: Exception) {}
 
-        // 2. High-priority Full-Screen Intent Notification with TAKE OVER / SKIP buttons
         val fullScreenIntent = Intent(this, LiveCallActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
             putExtra(LiveCallActivity.EXTRA_TAKEOVER_ALERT, true)
         }
         val fullScreenPending = PendingIntent.getActivity(
-            this,
-            10,
-            fullScreenIntent,
+            this, 10, fullScreenIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-
         val acceptPending = PendingIntent.getService(
-            this,
-            11,
+            this, 11,
             Intent(this, BridgeForegroundService::class.java).apply { action = ACTION_ACCEPT_TAKEOVER },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val skipPending = PendingIntent.getService(
-            this,
-            12,
+            this, 12,
             Intent(this, BridgeForegroundService::class.java).apply { action = ACTION_SKIP_TAKEOVER },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
@@ -346,8 +483,6 @@ class BridgeForegroundService : Service() {
 
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
         nm?.notify(TAKEOVER_NOTIFICATION_ID, alertNotif)
-
-        // 3. Also bring LiveCallActivity directly to foreground
         openLiveCallScreen(isTakeoverAlert = true)
     }
 
@@ -373,24 +508,11 @@ class BridgeForegroundService : Service() {
                 putExtra(LiveCallActivity.EXTRA_TAKEOVER_ALERT, isTakeoverAlert)
             }
             startActivity(intent)
-        } catch (e: Exception) {
-            Log.w(TAG, "Unable to launch LiveCallActivity directly: ${e.message}")
-        }
+        } catch (_: Exception) {}
     }
 
     private fun notifyUiMeta() {
         uiListener?.onCallMetaUpdated(activeLeadName, activePhoneNumber, takeoverState, takeoverReason)
-    }
-
-    private fun handleFallbackCommand(msg: JSONObject) {
-        if (msg.optString("type").equals("SAVE_CONTACT", ignoreCase = true)) {
-            ContactManager.saveLeadContact(
-                applicationContext,
-                msg.optString("display_name", "Lead"),
-                msg.optString("phone_number", ""),
-                msg.optString("notes", "")
-            )
-        }
     }
 
     private fun promoteToForeground(statusText: String) {
@@ -412,14 +534,11 @@ class BridgeForegroundService : Service() {
 
     private fun buildNotification(contentText: String): Notification {
         val openIntent = PendingIntent.getActivity(
-            this,
-            0,
-            Intent(this, LiveCallActivity::class.java),
+            this, 0, Intent(this, LiveCallActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val stopIntent = PendingIntent.getService(
-            this,
-            1,
+            this, 1,
             Intent(this, BridgeForegroundService::class.java).apply { action = ACTION_STOP },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
@@ -437,23 +556,13 @@ class BridgeForegroundService : Service() {
 
     private fun ensureNotificationChannels() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-
-        val persistenceChannel = NotificationChannel(
-            CHANNEL_ID,
-            "AI Calling Bridge Persistence",
-            NotificationManager.IMPORTANCE_LOW
-        ).apply {
-            description = "Keeps the AI Calling WebSocket & Audio DSP Bridge alive 24/7."
-        }
-        nm.createNotificationChannel(persistenceChannel)
-
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL_ID, "AI Calling Bridge Persistence", NotificationManager.IMPORTANCE_LOW)
+        )
         val ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
         val takeoverChannel = NotificationChannel(
-            TAKEOVER_CHANNEL_ID,
-            "Urgent Owner Call Takeover Alerts",
-            NotificationManager.IMPORTANCE_HIGH
+            TAKEOVER_CHANNEL_ID, "Urgent Owner Call Takeover Alerts", NotificationManager.IMPORTANCE_HIGH
         ).apply {
-            description = "Full-screen high-priority alert when a lead requests to speak with the owner."
             enableVibration(true)
             vibrationPattern = longArrayOf(0, 500, 200, 500, 200, 700)
             setSound(
@@ -477,9 +586,7 @@ class BridgeForegroundService : Service() {
                 wakeLock?.setReferenceCounted(false)
             }
             if (wakeLock?.isHeld == false) wakeLock?.acquire()
-        } catch (e: Exception) {
-            Log.w(TAG, "WakeLock failed: ${e.message}")
-        }
+        } catch (_: Exception) {}
 
         try {
             if (wifiLock == null) {
@@ -493,12 +600,12 @@ class BridgeForegroundService : Service() {
                 wifiLock?.setReferenceCounted(false)
             }
             if (wifiLock?.isHeld == false) wifiLock?.acquire()
-        } catch (e: Exception) {
-            Log.w(TAG, "WifiLock failed: ${e.message}")
-        }
+        } catch (_: Exception) {}
     }
 
     private fun teardown() {
+        callKickoffJob?.cancel()
+        activeVoiceSession = false
         stopTakeoverAlarm()
         isRunning = false
         connectionStatus = "Bridge stopped"
