@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.telecom.TelecomManager
@@ -15,8 +16,10 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -25,12 +28,10 @@ import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 /**
- * CallAccessibilityService v2.0
- * Cooperates with BridgeForegroundService & CallNotificationListenerService to:
- * - Intercept incoming SIM & WhatsApp calls and query `/api/check-call` within 300ms
- * - Enforce Rule 01 (Saved Contacts Safeguard) locally + via Cloud Rule Engine
- * - Auto-answer / auto-dial SIM & WhatsApp calls, activate speakerphone, and trigger DSP audio
- * - Execute SAVE_CONTACT & HANGUP_CALL tool actions from Gemini Live
+ * CallAccessibilityService
+ * - Dynamically ensures TelephonyCallback registration even if permissions were granted AFTER service start
+ * - Triggers CALL_STARTED + AudioStreamBridge on OFFHOOK with a reliable 4s outbound fallback
+ * - Re-asserts speakerphone after InCallUI connects so AI voice & caller audio flow cleanly
  */
 class CallAccessibilityService : AccessibilityService() {
 
@@ -56,12 +57,13 @@ class CallAccessibilityService : AccessibilityService() {
     @Volatile private var approvedIncomingWhatsAppCaller: String = ""
 
     private var telephonyCallback: Any? = null
+    private var outboundFallbackJob: Job? = null
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
-        registerTelephonyMonitor()
-        Log.i(TAG, "CallAccessibilityService v2.0 connected.")
+        ensureTelephonyMonitorRegistered()
+        Log.i(TAG, "CallAccessibilityService connected.")
     }
 
     fun onIncomingWhatsAppNotification(callerLabel: String) {
@@ -80,7 +82,6 @@ class CallAccessibilityService : AccessibilityService() {
                 pendingDirection = "INBOUND"
                 pendingPhone = callerLabel
                 pendingLeadName = callerLabel
-                Log.i(TAG, "Approved incoming WhatsApp call from $callerLabel via NotificationListener")
             }
         }
     }
@@ -92,7 +93,6 @@ class CallAccessibilityService : AccessibilityService() {
 
         val root = rootInActiveWindow ?: return
         try {
-            // Outbound WhatsApp dial click
             if (pendingChannel == "WHATSAPP" && pendingDirection != "INBOUND" &&
                 pendingPhone.isNotEmpty() && !activeCallHandledByAi
             ) {
@@ -104,7 +104,6 @@ class CallAccessibilityService : AccessibilityService() {
                 }
             }
 
-            // Incoming WhatsApp call answer click
             val answerNode = findClickableByTextOrDesc(root, listOf("Answer", "Accept"))
             if (answerNode != null && !activeCallHandledByAi) {
                 if (approvedIncomingWhatsAppCaller.isNotEmpty()) {
@@ -133,6 +132,7 @@ class CallAccessibilityService : AccessibilityService() {
                 }
             }
         } finally {
+            @Suppress("DEPRECATION")
             root.recycle()
         }
     }
@@ -142,6 +142,7 @@ class CallAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        outboundFallbackJob?.cancel()
         stopAiAudioSession()
         scope.cancel()
         instance = null
@@ -151,6 +152,7 @@ class CallAccessibilityService : AccessibilityService() {
     fun handleCloudCommand(msg: JSONObject) {
         when (msg.optString("type").uppercase()) {
             "DIAL_OUTBOUND", "DIAL_REMINDER" -> {
+                ensureTelephonyMonitorRegistered()
                 val phone = msg.optString("phone_number")
                 val leadName = msg.optString("lead_name", "Lead")
                 val channel = msg.optString("channel", "SIM").uppercase()
@@ -169,6 +171,16 @@ class CallAccessibilityService : AccessibilityService() {
                     dialWhatsApp(phone)
                 } else {
                     dialSim(phone)
+                    // Guaranteed fallback: if OEM delays/suppresses TelephonyCallback OFFHOOK,
+                    // start AI voice session & speakerphone after dialer launches
+                    outboundFallbackJob?.cancel()
+                    outboundFallbackJob = scope.launch {
+                        delay(4000L)
+                        if (!activeCallHandledByAi && pendingPhone.isNotBlank()) {
+                            Log.i(TAG, "Outbound fallback triggering startAiAudioSession for $pendingPhone")
+                            startAiAudioSession()
+                        }
+                    }
                 }
             }
 
@@ -240,6 +252,7 @@ class CallAccessibilityService : AccessibilityService() {
                     findClickableByTextOrDesc(root, listOf("End call", "Hang up"))
                         ?.performAction(AccessibilityNodeInfo.ACTION_CLICK)
                 } finally {
+                    @Suppress("DEPRECATION")
                     root.recycle()
                 }
             }
@@ -259,6 +272,7 @@ class CallAccessibilityService : AccessibilityService() {
     private fun startAiAudioSession() {
         if (activeCallHandledByAi) return
         activeCallHandledByAi = true
+        outboundFallbackJob?.cancel()
         val isSaved = ContactManager.isNumberSaved(applicationContext, pendingPhone)
         BridgeForegroundService.instance?.sendControl(
             JSONObject().apply {
@@ -274,9 +288,25 @@ class CallAccessibilityService : AccessibilityService() {
             }
         )
         BridgeForegroundService.instance?.startAudioStream()
+
+        // Re-assert speakerphone after 1.5s so Android InCallUI does not reset audio routing
+        scope.launch {
+            delay(1500L)
+            if (activeCallHandledByAi) {
+                try {
+                    val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                    @Suppress("DEPRECATION")
+                    if (am != null) {
+                        am.mode = AudioManager.MODE_IN_COMMUNICATION
+                        am.isSpeakerphoneOn = true
+                    }
+                } catch (_: Exception) {}
+            }
+        }
     }
 
     private fun stopAiAudioSession() {
+        outboundFallbackJob?.cancel()
         if (!activeCallHandledByAi) return
         activeCallHandledByAi = false
         BridgeForegroundService.instance?.stopAudioStream()
@@ -322,7 +352,8 @@ class CallAccessibilityService : AccessibilityService() {
     }
 
     @SuppressLint("MissingPermission")
-    private fun registerTelephonyMonitor() {
+    private fun ensureTelephonyMonitorRegistered() {
+        if (telephonyCallback != null) return
         val tm = getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager ?: return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val cb = object : TelephonyCallback(), TelephonyCallback.CallStateListener {
@@ -330,11 +361,12 @@ class CallAccessibilityService : AccessibilityService() {
                     handleSimCallState(state, pendingPhone)
                 }
             }
-            telephonyCallback = cb
             try {
                 tm.registerTelephonyCallback(mainExecutor, cb)
+                telephonyCallback = cb
+                Log.i(TAG, "TelephonyCallback registered successfully.")
             } catch (e: Exception) {
-                Log.e(TAG, "Failed registering TelephonyCallback", e)
+                Log.w(TAG, "TelephonyCallback registration deferred: ${e.message}")
             }
         } else {
             @Suppress("DEPRECATION")
@@ -344,9 +376,13 @@ class CallAccessibilityService : AccessibilityService() {
                     handleSimCallState(state, phoneNumber.orEmpty())
                 }
             }
-            telephonyCallback = listener
-            @Suppress("DEPRECATION")
-            tm.listen(listener, PhoneStateListener.LISTEN_CALL_STATE)
+            try {
+                @Suppress("DEPRECATION")
+                tm.listen(listener, PhoneStateListener.LISTEN_CALL_STATE)
+                telephonyCallback = listener
+            } catch (e: Exception) {
+                Log.w(TAG, "PhoneStateListener registration deferred: ${e.message}")
+            }
         }
     }
 
@@ -416,6 +452,7 @@ class CallAccessibilityService : AccessibilityService() {
         for (i in 0 until node.childCount) {
             val child = node.getChild(i) ?: continue
             val res = extractFirstText(child)
+            @Suppress("DEPRECATION")
             child.recycle()
             if (res.isNotEmpty()) return res
         }

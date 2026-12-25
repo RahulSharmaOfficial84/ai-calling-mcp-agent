@@ -4,7 +4,7 @@ Cloud Engine Entrypoint (Module 3.1 - 3.4):
 - Real-time Live Transcript streaming (<200ms) to Android LiveCallActivity
 - Owner Escalation & Seamless Takeover Handoff (`TAKEOVER_REQUEST`, `TAKEOVER_ACTIVE`,
   `TAKEOVER_ENDED`, `TAKEOVER_SKIPPED` with 12-second auto-timeout fallback)
-- Operates strictly within <= 512MB RAM (Hostless.cloud / Railway free tier).
+- Auto-greeting kick-off on CALL_STARTED + `/health` live diagnostic telemetry.
 """
 
 from __future__ import annotations
@@ -48,6 +48,11 @@ OWNER_ESCALATION_INSTRUCTION = (
     "and simultaneously call the `request_owner_takeover` tool with the reason."
 )
 
+INITIAL_GREETING_DIRECTIVE = (
+    "The phone call has just connected. Immediately speak your first warm greeting in natural "
+    "Hindi/Hinglish right now (do not wait for the other person to speak first)."
+)
+
 TAKEOVER_FAREWELL_DIRECTIVE = (
     "The owner has finished speaking with the client and handed the call back to you. "
     "Immediately speak this exact polite closing farewell in Hindi/Hinglish: "
@@ -78,6 +83,8 @@ class AndroidBridgeHub:
         self.active_call: Optional[Dict[str, Any]] = None
         self.live_session: Optional[GeminiLiveBridgeSession] = None
         self.takeover_timeout_task: Optional[asyncio.Task] = None
+        self.last_event: str = "IDLE"
+        self.last_error: Optional[str] = None
         self._send_lock = asyncio.Lock()
 
     @property
@@ -201,6 +208,8 @@ async def health() -> Dict[str, Any]:
         "version": "2.0.0",
         "android_connected": hub.is_connected,
         "active_call_id": hub.active_call["call_id"] if hub.active_call else None,
+        "last_event": hub.last_event,
+        "last_error": hub.last_error,
         "gemini_keys": rotator.health_snapshot(),
     }
 
@@ -237,6 +246,7 @@ async def api_dispatch_campaign(req: DispatchCampaignRequest) -> Dict[str, Any]:
 
     first = leads[0]
     await db.update_lead_status(first["phone_number"], "QUEUED")
+    hub.last_event = f"DISPATCHED:{first['phone_number']}"
     sent = await hub.send_control(
         {
             "type": "DIAL_OUTBOUND",
@@ -308,6 +318,7 @@ async def android_bridge_ws(ws: WebSocket) -> None:
     await ws.accept()
     hub.android_ws = ws
     hub.connected_at = time.time()
+    hub.last_event = "ANDROID_CONNECTED"
     logger.info("Android Companion Bridge connected.")
 
     try:
@@ -327,6 +338,7 @@ async def android_bridge_ws(ws: WebSocket) -> None:
     except WebSocketDisconnect:
         logger.info("Android Companion Bridge disconnected.")
     except Exception as exc:
+        hub.last_error = f"WS error: {exc}"
         logger.error("Android WS error: %s", exc)
     finally:
         await _finalize_active_call_if_any()
@@ -347,6 +359,7 @@ async def _trigger_takeover_skipped(call_id: str) -> None:
 
 async def _handle_android_control(msg: Dict[str, Any]) -> None:
     msg_type = str(msg.get("type", "")).upper()
+    hub.last_event = msg_type
 
     if msg_type == "PING":
         await hub.send_control({"type": "PONG", "ts": int(time.time() * 1000)})
@@ -388,6 +401,7 @@ async def _handle_android_control(msg: Dict[str, Any]) -> None:
             reminder_message=reminder_msg if direction == "REMINDER" else None,
         )
         if decision.action != "AUTO_HANDLE":
+            hub.last_event = f"IGNORED:{decision.reason}"
             await hub.send_control({"type": "IGNORE_CALL", "reason": decision.reason})
             return
 
@@ -479,17 +493,26 @@ async def _handle_android_control(msg: Dict[str, Any]) -> None:
             on_transcript=handle_live_transcript,
         )
         hub.live_session = session
-        await session.start()
-        await rule_engine.consume_rule_if_used(decision.rule_id)
-        await hub.send_control(
-            {
-                "type": "SESSION_READY",
-                "call_id": call_id,
-                "mode": decision.mode,
-                "lead_name": decision.lead_name,
-                "phone_number": phone,
-            }
-        )
+        try:
+            await session.start()
+            hub.last_error = None
+            await rule_engine.consume_rule_if_used(decision.rule_id)
+            await hub.send_control(
+                {
+                    "type": "SESSION_READY",
+                    "call_id": call_id,
+                    "mode": decision.mode,
+                    "lead_name": decision.lead_name,
+                    "phone_number": phone,
+                }
+            )
+            # Trigger immediate AI voice greeting so the AI speaks first on connect
+            await session.inject_system_directive(INITIAL_GREETING_DIRECTIVE)
+            hub.last_event = f"LIVE_AI_ACTIVE:{call_id}"
+        except Exception as exc:
+            hub.last_error = f"Gemini Live start failed: {exc}"
+            logger.error("Gemini Live start failed: %s", exc)
+            await handle_live_transcript("AI", f"[Gemini Live Error] {exc}")
         return
 
     if msg_type == "CALL_ENDED":
