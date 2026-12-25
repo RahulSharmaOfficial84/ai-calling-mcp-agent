@@ -6,8 +6,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
 import android.media.AudioManager
@@ -25,6 +27,7 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.telecom.TelecomManager
+import android.telephony.TelephonyManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -35,14 +38,20 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.json.JSONObject
+import java.net.URLEncoder
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
 
 /**
  * BridgeForegroundService
  * - Bulletproof 24/7 anti-kill Foreground Service with WakeLock & WifiLock
- * - Directly places SIM outbound calls via TelecomManager.placeCall / ACTION_CALL (zero popup,
- *   zero dependency on AccessibilityService binding for SIM calls!) and starts AI voice streaming
+ * - Registers dynamic ACTION_PHONE_STATE_CHANGED BroadcastReceiver to capture
+ *   EXTRA_INCOMING_NUMBER on Android 10-14+, query /api/check-call, auto-answer
+ *   via TelecomManager.acceptRingingCall(), and start/stop AI voice on OFFHOOK/IDLE
+ * - Directly places SIM outbound calls via TelecomManager.placeCall / ACTION_CALL
  * - Streams real-time Live Transcript lines (<200ms) to LiveCallActivity
  * - Triggers Hard Full-Screen Takeover Alert on `TAKEOVER_REQUEST`
  */
@@ -117,6 +126,10 @@ class BridgeForegroundService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val httpClient = OkHttpClient.Builder()
+        .connectTimeout(2500, TimeUnit.MILLISECONDS)
+        .readTimeout(2500, TimeUnit.MILLISECONDS)
+        .build()
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -126,6 +139,88 @@ class BridgeForegroundService : Service() {
     private var callKickoffJob: Job? = null
 
     @Volatile private var activeVoiceSession: Boolean = false
+    @Volatile private var pendingInboundPhone: String = ""
+    @Volatile private var pendingInboundName: String = ""
+    @Volatile private var pendingInboundApproved: Boolean = false
+    @Volatile private var lastCheckedRingNumber: String = ""
+    @Volatile private var lastCheckedRingTs: Long = 0L
+
+    private var phoneStateReceiverRegistered = false
+
+    private val phoneStateReceiver = object : BroadcastReceiver() {
+        @Suppress("DEPRECATION")
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != TelephonyManager.ACTION_PHONE_STATE_CHANGED) return
+            val stateStr = intent.getStringExtra(TelephonyManager.EXTRA_STATE) ?: return
+            val incomingNumber = intent.getStringExtra(TelephonyManager.EXTRA_INCOMING_NUMBER)?.trim().orEmpty()
+
+            when (stateStr) {
+                TelephonyManager.EXTRA_STATE_RINGING -> {
+                    if (incomingNumber.isEmpty()) return
+                    val now = System.currentTimeMillis()
+                    if (incomingNumber == lastCheckedRingNumber && (now - lastCheckedRingTs) < 4000L) return
+                    lastCheckedRingNumber = incomingNumber
+                    lastCheckedRingTs = now
+
+                    Log.i(TAG, "Incoming SIM call detected via PHONE_STATE: $incomingNumber")
+                    val savedName = ContactManager.lookupContactName(applicationContext, incomingNumber)
+                    val isSaved = savedName != null
+                    scope.launch {
+                        val action = queryCloudCheckCall(
+                            phone = incomingNumber,
+                            isSaved = isSaved,
+                            direction = "INBOUND",
+                            callerName = savedName.orEmpty()
+                        )
+                        sendClientLog("INBOUND_CHECK:$incomingNumber:$action")
+                        if (action == "AUTO_HANDLE") {
+                            pendingInboundPhone = incomingNumber
+                            pendingInboundName = savedName ?: "Caller"
+                            pendingInboundApproved = true
+                            activeLeadName = pendingInboundName
+                            activePhoneNumber = incomingNumber
+                            notifyUiMeta()
+                            acceptSimCallDirect()
+                        }
+                    }
+                }
+
+                TelephonyManager.EXTRA_STATE_OFFHOOK -> {
+                    if (pendingInboundApproved && pendingInboundPhone.isNotBlank() && !activeVoiceSession) {
+                        val phone = pendingInboundPhone
+                        val name = pendingInboundName
+                        pendingInboundApproved = false
+                        scope.launch {
+                            delay(600L)
+                            val isSaved = ContactManager.isNumberSaved(applicationContext, phone)
+                            sendControl(
+                                JSONObject().apply {
+                                    put("type", "CALL_STARTED")
+                                    put("phone_number", phone)
+                                    put("lead_name", name)
+                                    put("direction", "INBOUND")
+                                    put("channel", "SIM")
+                                    put("is_saved_in_contacts", isSaved)
+                                }
+                            )
+                            startAudioStream()
+                            enforceSpeakerphone()
+                        }
+                    }
+                }
+
+                TelephonyManager.EXTRA_STATE_IDLE -> {
+                    pendingInboundApproved = false
+                    pendingInboundPhone = ""
+                    pendingInboundName = ""
+                    if (activeVoiceSession) {
+                        stopAudioStream()
+                        sendControl(JSONObject().put("type", "CALL_ENDED"))
+                    }
+                }
+            }
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -133,6 +228,7 @@ class BridgeForegroundService : Service() {
         super.onCreate()
         instance = this
         ensureNotificationChannels()
+        registerPhoneStateReceiver()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -161,6 +257,7 @@ class BridgeForegroundService : Service() {
                     .edit().putBoolean(KEY_AUTO_START, true).apply()
                 promoteToForeground("AI Calling Bridge Active — Connecting...")
                 acquireLocks()
+                registerPhoneStateReceiver()
                 connectFromPrefs()
                 BridgeWatchdogWorker.schedule(applicationContext)
                 isRunning = true
@@ -170,10 +267,36 @@ class BridgeForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        unregisterPhoneStateReceiver()
         teardown()
         scope.cancel()
         instance = null
         super.onDestroy()
+    }
+
+    private fun registerPhoneStateReceiver() {
+        if (phoneStateReceiverRegistered) return
+        try {
+            val filter = IntentFilter(TelephonyManager.ACTION_PHONE_STATE_CHANGED)
+            ContextCompat.registerReceiver(
+                this,
+                phoneStateReceiver,
+                filter,
+                ContextCompat.RECEIVER_EXPORTED
+            )
+            phoneStateReceiverRegistered = true
+            Log.i(TAG, "Registered dynamic PHONE_STATE receiver for incoming calls.")
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed registering PHONE_STATE receiver: ${e.message}")
+        }
+    }
+
+    private fun unregisterPhoneStateReceiver() {
+        if (!phoneStateReceiverRegistered) return
+        try {
+            unregisterReceiver(phoneStateReceiver)
+        } catch (_: Exception) {}
+        phoneStateReceiverRegistered = false
     }
 
     fun sendControl(json: JSONObject): Boolean = wsClient?.sendControl(json) ?: false
@@ -299,8 +422,6 @@ class BridgeForegroundService : Service() {
             "dial_outbound", "dial_reminder" -> {
                 val channel = msg.optString("channel", "SIM").uppercase()
                 if (channel == "SIM") {
-                    // Handle SIM dialing & AI voice directly inside ForegroundService
-                    // (works 100% reliably even if AccessibilityService is unbound!)
                     handleDirectSimOutbound(msg)
                 } else {
                     CallAccessibilityService.instance?.handleCloudCommand(msg)
@@ -330,6 +451,23 @@ class BridgeForegroundService : Service() {
     }
 
     @SuppressLint("MissingPermission")
+    private fun acceptSimCallDirect() {
+        mainHandler.post {
+            val tm = getSystemService(Context.TELECOM_SERVICE) as? TelecomManager ?: return@post
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                try {
+                    @Suppress("DEPRECATION")
+                    tm.acceptRingingCall()
+                    sendClientLog("INBOUND_ACCEPTED_OK")
+                } catch (e: Exception) {
+                    Log.e(TAG, "acceptRingingCall failed: ${e.message}")
+                    sendClientLog("INBOUND_ACCEPT_FAILED:${e.message}")
+                }
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
     private fun handleDirectSimOutbound(msg: JSONObject) {
         val phone = msg.optString("phone_number", "").trim()
         val leadName = msg.optString("lead_name", "Lead").trim()
@@ -349,7 +487,6 @@ class BridgeForegroundService : Service() {
         activePhoneNumber = phone
         notifyUiMeta()
 
-        // Place call directly via TelecomManager.placeCall (zero user tap, works from background)
         mainHandler.post {
             var placed = false
             try {
@@ -383,7 +520,6 @@ class BridgeForegroundService : Service() {
             }
         }
 
-        // Start AI voice session & enforce speakerphone right after call initiates
         callKickoffJob?.cancel()
         callKickoffJob = scope.launch {
             delay(3000L)
@@ -401,14 +537,52 @@ class BridgeForegroundService : Service() {
             )
             startAudioStream()
             delay(1500L)
-            try {
-                val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-                @Suppress("DEPRECATION")
-                if (am != null) {
-                    am.mode = AudioManager.MODE_IN_COMMUNICATION
-                    am.isSpeakerphoneOn = true
-                }
-            } catch (_: Exception) {}
+            enforceSpeakerphone()
+        }
+    }
+
+    private fun enforceSpeakerphone() {
+        try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            @Suppress("DEPRECATION")
+            if (am != null) {
+                am.mode = AudioManager.MODE_IN_COMMUNICATION
+                am.isSpeakerphoneOn = true
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun queryCloudCheckCall(
+        phone: String,
+        isSaved: Boolean,
+        direction: String,
+        callerName: String
+    ): String {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val baseUrl = prefs.getString(KEY_SERVER_URL, "")?.trim()?.trimEnd('/').orEmpty()
+        val token = prefs.getString(KEY_AUTH_TOKEN, "")?.trim().orEmpty()
+        if (baseUrl.isEmpty() || token.isEmpty()) return "IGNORE"
+
+        val url = "$baseUrl/api/check-call" +
+            "?number=${URLEncoder.encode(phone, "UTF-8")}" +
+            "&is_saved=$isSaved" +
+            "&direction=${URLEncoder.encode(direction, "UTF-8")}" +
+            "&caller_name=${URLEncoder.encode(callerName, "UTF-8")}"
+
+        val req = Request.Builder()
+            .url(url)
+            .addHeader("Authorization", "Bearer $token")
+            .get()
+            .build()
+
+        return try {
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return "IGNORE"
+                JSONObject(resp.body?.string().orEmpty()).optString("action", "IGNORE")
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "check-call failed: ${e.message}")
+            "IGNORE"
         }
     }
 
