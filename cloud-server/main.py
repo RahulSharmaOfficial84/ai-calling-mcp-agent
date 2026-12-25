@@ -479,7 +479,10 @@ async def _handle_android_control(msg: Dict[str, Any]) -> None:
                 outcome = str(fn_args.get("outcome", "COMPLETED")).upper()
                 if outcome == "NOT_INTERESTED":
                     await db.update_lead_status(phone, "DO_NOT_CALL", notes="Declined website pitch.")
-                await hub.send_control({"type": "HANGUP_CALL", "call_id": call_id, "outcome": outcome})
+                async def _delayed_hangup() -> None:
+                    await asyncio.sleep(4.5)
+                    await hub.send_control({"type": "HANGUP_CALL", "call_id": call_id, "outcome": outcome})
+                asyncio.create_task(_delayed_hangup())
                 return {"status": "hangup_dispatched"}
 
             return {"status": "unknown_tool"}
