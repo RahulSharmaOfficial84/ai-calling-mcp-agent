@@ -1,0 +1,10 @@
+.env
+__pycache__/
+*.pyc
+*.db
+*.db-wal
+*.db-shm
+android-bridge/.gradle/
+android-bridge/app/build/
+android-bridge/build/
+android-bridge/local.properties

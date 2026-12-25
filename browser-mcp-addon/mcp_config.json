@@ -1,0 +1,29 @@
+{
+  "mcpServers": {
+    "ai-calling-lead-scraper": {
+      "command": "python3",
+      "args": ["browser-mcp-addon/maps_lead_scraper.py"],
+      "env": {
+        "CLOUD_SERVER_URL": "${CLOUD_SERVER_URL}",
+        "CLOUD_AUTH_TOKEN": "${CLOUD_AUTH_TOKEN}",
+        "LEADS_JSON_PATH": "./browser-mcp-addon/leads.json"
+      }
+    },
+    "ai-calling-dialer-bridge": {
+      "command": "python3",
+      "args": ["browser-mcp-addon/dialer_bridge_tool.py"],
+      "env": {
+        "CLOUD_SERVER_URL": "${CLOUD_SERVER_URL}",
+        "CLOUD_AUTH_TOKEN": "${CLOUD_AUTH_TOKEN}"
+      }
+    },
+    "ai-calling-report-reader": {
+      "command": "python3",
+      "args": ["browser-mcp-addon/call_report_reader.py"],
+      "env": {
+        "CLOUD_SERVER_URL": "${CLOUD_SERVER_URL}",
+        "CLOUD_AUTH_TOKEN": "${CLOUD_AUTH_TOKEN}"
+      }
+    }
+  }
+}
