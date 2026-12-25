@@ -6,10 +6,10 @@ on:
     paths:
       - 'android-bridge/**'
       - '.github/workflows/build-apk.yml'
-  pull_request:
-    paths:
-      - 'android-bridge/**'
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build-apk:
@@ -27,7 +27,11 @@ jobs:
         with:
           distribution: 'temurin'
           java-version: '17'
-          cache: 'gradle'
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
@@ -37,20 +41,26 @@ jobs:
           yes | sdkmanager --licenses || true
           sdkmanager "platforms;android-34" "build-tools;34.0.0"
 
-      - name: Grant execute permission for gradlew
-        run: chmod +x gradlew
+      - name: Build Debug APK
+        run: gradle assembleDebug --no-daemon
 
-      - name: Build Debug & Release APKs
-        run: ./gradlew assembleDebug assembleRelease --no-daemon
+      - name: Prepare APK Asset
+        run: cp app/build/outputs/apk/debug/app-debug.apk ai-calling-bridge-debug.apk
 
-      - name: Upload Debug APK
+      - name: Publish Direct APK Download Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest ai-calling-bridge-debug.apk --clobber
+          else
+            gh release create latest ai-calling-bridge-debug.apk \
+              --title "AI Calling Bridge APK (Latest)" \
+              --notes "Latest compiled debug APK for AI Calling Bridge."
+          fi
+
+      - name: Upload Debug APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: ai-calling-bridge-debug-apk
-          path: android-bridge/app/build/outputs/apk/debug/app-debug.apk
-
-      - name: Upload Release Unsigned APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: ai-calling-bridge-release-unsigned-apk
-          path: android-bridge/app/build/outputs/apk/release/app-release-unsigned.apk
+          path: android-bridge/ai-calling-bridge-debug.apk
